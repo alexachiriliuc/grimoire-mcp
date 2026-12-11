@@ -1,0 +1,483 @@
+﻿import { getOAuthApi } from "@cloudflare/workers-oauth-provider";
+import { describe, it, expect, vi } from "vitest";
+import worker, { providerOptions } from "../src/index";
+import { fixture } from "./helpers";
+const origin = "https://grimoire.example";
+function rpc(method: string, params: unknown = {}, id: number | undefined = 1) {
+  return { jsonrpc: "2.0", id, method, params };
+}
+async function authorized() {
+  const f = fixture();
+  const oauth = getOAuthApi(providerOptions(f.env), f.env);
+  const client = await oauth.createClient({
+    redirectUris: ["https://client.example/callback"],
+    tokenEndpointAuthMethod: "none",
+    grantTypes: ["authorization_code", "refresh_token"],
+    responseTypes: ["code"],
+  });
+  const verifier = "a".repeat(64);
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(verifier),
+  );
+  const challenge = Buffer.from(digest).toString("base64url");
+  const query = new URLSearchParams({
+    client_id: client.clientId,
+    redirect_uri: "https://client.example/callback",
+    response_type: "code",
+    scope: "mcp:read offline_access",
+    resource: origin + "/mcp",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state: "client-state",
+  });
+  const request = await oauth.parseAuthRequest(
+    new Request(origin + "/authorize?" + query),
+  );
+  const grant = await oauth.completeAuthorization({
+    request,
+    userId: f.env.OWNER_GOOGLE_SUB,
+    metadata: {},
+    scope: request.scope,
+    props: { sub: f.env.OWNER_GOOGLE_SUB },
+  });
+  // Seed through real library into isolated namespace, as the Worker would.
+  for (const [key, value] of [...f.records]) {
+    f.records.set("test-v02:" + key, value);
+    f.records.delete(key);
+  }
+  const form = new URLSearchParams({
+    grant_type: "authorization_code",
+    client_id: client.clientId,
+    code: new URL(grant.redirectTo).searchParams.get("code")!,
+    code_verifier: verifier,
+    redirect_uri: "https://client.example/callback",
+    resource: origin + "/mcp",
+  });
+  const exchange = () =>
+    worker.fetch(
+      new Request(origin + "/oauth/token", { method: "POST", body: form }),
+      f.env,
+      f.ctx,
+    );
+  const response = await exchange();
+  expect(response.status).toBe(200);
+  const tokens = (await response.json()) as {
+    access_token: string;
+    refresh_token: string;
+  };
+  const call = (body: unknown, headers: Record<string, string> = {}) =>
+    worker.fetch(
+      new Request(origin + "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + tokens.access_token,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          ...headers,
+        },
+        body: typeof body === "string" ? body : JSON.stringify(body),
+      }),
+      f.env,
+      f.ctx,
+    );
+  return { ...f, call, exchange, tokens, client };
+}
+describe("Worker and actual OAuth provider", () => {
+  it.each(["initialize", "tools/list", "tools/call"])(
+    "rejects anonymous %s",
+    async (method) => {
+      const f = fixture();
+      const r = await worker.fetch(
+        new Request(origin + "/mcp", {
+          method: "POST",
+          body: JSON.stringify(rpc(method)),
+        }),
+        f.env,
+        f.ctx,
+      );
+      expect(r.status).toBe(401);
+      expect(r.headers.get("WWW-Authenticate")).toContain("resource_metadata");
+    },
+  );
+  it.each(["garbage", "google-id-token"])(
+    "rejects invalid/substituted token %s",
+    async (token) => {
+      const f = fixture();
+      expect(
+        (
+          await worker.fetch(
+            new Request(origin + "/mcp", {
+              headers: { Authorization: "Bearer " + token },
+            }),
+            f.env,
+            f.ctx,
+          )
+        ).status,
+      ).toBe(401);
+    },
+  );
+  it("fails closed without configuration", async () => {
+    const f = fixture();
+    f.env.OWNER_GOOGLE_SUB = "";
+    expect(
+      (await worker.fetch(new Request(origin + "/mcp"), f.env, f.ctx)).status,
+    ).toBe(503);
+  });
+  it("rejects foreign origins", async () => {
+    const f = fixture();
+    expect(
+      (
+        await worker.fetch(
+          new Request(origin + "/mcp", {
+            headers: { Origin: "https://evil.example" },
+          }),
+          f.env,
+          f.ctx,
+        )
+      ).status,
+    ).toBe(403);
+  });
+  it("rejects missing state without leaking callback secrets", async () => {
+    const f = fixture();
+    const r = await worker.fetch(
+      new Request(origin + "/callback?code=sensitive-canary"),
+      f.env,
+      f.ctx,
+    );
+    expect(r.status).toBe(400);
+    expect(await r.text()).not.toContain("sensitive-canary");
+  });
+  it("returns minimal health and denies unknown routes", async () => {
+    const f = fixture();
+    expect(
+      await (
+        await worker.fetch(new Request(origin + "/health"), f.env, f.ctx)
+      ).json(),
+    ).toEqual({ status: "ok" });
+    expect(
+      (await worker.fetch(new Request(origin + "/private"), f.env, f.ctx))
+        .status,
+    ).toBe(404);
+  });
+  it("initializes legacy protocol", async () => {
+    const a = await authorized();
+    const r = await a.call(
+      rpc("initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      }),
+    );
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain("2025-11-25");
+  });
+  it("discovers tools", async () => {
+    const a = await authorized();
+    const r = await a.call(rpc("tools/list"));
+    expect(r.status).toBe(200);
+    const body = await r.text();
+    expect(body).toContain("read_note");
+    expect(body).toContain("readOnlyHint");
+  });
+  it.each(["ping", "read_note"])("invokes %s", async (name) => {
+    const a = await authorized();
+    const r = await a.call(rpc("tools/call", { name, arguments: {} }));
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain("structuredContent");
+  });
+  it.each([
+    { name: "unknown", arguments: {} },
+    { name: "ping", arguments: { extra: true } },
+  ])("rejects tool input %j", async (params) => {
+    const a = await authorized();
+    const r = await a.call(rpc("tools/call", params));
+    expect(await r.text()).toMatch(/error|isError/);
+  });
+  it.each(["{", "[]", '{"wrong":true}'])(
+    "rejects malformed request %s",
+    async (body) => {
+      const a = await authorized();
+      expect((await a.call(body)).status).toBeGreaterThanOrEqual(400);
+    },
+  );
+  it("rejects unsupported RPC method", async () => {
+    const a = await authorized();
+    expect(await (await a.call(rpc("unknown"))).text()).toContain("error");
+  });
+  it("rejects content type and negotiation", async () => {
+    const a = await authorized();
+    expect(
+      (await a.call(rpc("ping"), { "Content-Type": "text/plain" })).status,
+    ).toBe(415);
+    expect((await a.call(rpc("ping"), { Accept: "text/plain" })).status).toBe(
+      406,
+    );
+  });
+  it("rejects oversized body", async () => {
+    const a = await authorized();
+    expect((await a.call("x".repeat(65537))).status).toBe(413);
+  });
+  it("rejects sequential authorization code replay", async () => {
+    const a = await authorized();
+    expect((await a.exchange()).status).toBe(400);
+  });
+  it("rejects owner changed after issuance", async () => {
+    const a = await authorized();
+    a.env.OWNER_GOOGLE_SUB = "different";
+    expect((await a.call(rpc("ping"))).status).toBe(403);
+  });
+  it("rejects open redirect", async () => {
+    const f = fixture();
+    const r = await worker.fetch(
+      new Request(
+        origin +
+          "/authorize?client_id=unknown&redirect_uri=https://evil.example&response_type=code",
+      ),
+      f.env,
+      f.ctx,
+    );
+    expect(r.status).toBe(400);
+    expect(r.headers.get("Location")).toBeNull();
+  });
+});
+
+describe("additional protocol and token contracts", () => {
+  it("rejects expired issued token", async () => {
+    const a = await authorized();
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 901000);
+    try {
+      expect((await a.call(rpc("ping"))).status).toBe(401);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+  it("rejects a different resource on refresh", async () => {
+    const a = await authorized();
+    const r = await worker.fetch(
+      new Request(origin + "/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: a.client.clientId,
+          refresh_token: a.tokens.refresh_token,
+          resource: "https://other.example/mcp",
+        }),
+      }),
+      a.env,
+      a.ctx,
+    );
+    expect(r.status).toBe(400);
+  });
+  it("refreshes a real issued grant", async () => {
+    const a = await authorized();
+    const r = await worker.fetch(
+      new Request(origin + "/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: a.client.clientId,
+          refresh_token: a.tokens.refresh_token,
+          resource: origin + "/mcp",
+        }),
+      }),
+      a.env,
+      a.ctx,
+    );
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain("access_token");
+  });
+  it("handles initialized notification", async () => {
+    const a = await authorized();
+    expect(
+      (await a.call({ jsonrpc: "2.0", method: "notifications/initialized" }))
+        .status,
+    ).toBe(202);
+  });
+  it("negotiates unsupported legacy version", async () => {
+    const a = await authorized();
+    const r = await a.call(
+      rpc("initialize", {
+        protocolVersion: "1900-01-01",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      }),
+    );
+    expect(r.status).toBe(200);
+    expect(await r.text()).not.toContain("1900-01-01");
+  });
+  it("discovers modern protocol", async () => {
+    const a = await authorized();
+    const r = await a.call(
+      rpc("server/discover", {
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+      }),
+      { "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "server/discover" },
+    );
+    expect(await r.clone().text()).toContain("grimoire");
+    expect(r.status).toBe(200);
+  });
+  it("rejects unsupported HTTP method", async () => {
+    const f = fixture();
+    expect(
+      (
+        await worker.fetch(
+          new Request(origin + "/mcp", { method: "PUT" }),
+          f.env,
+          f.ctx,
+        )
+      ).status,
+    ).toBe(405);
+  });
+  it("publishes discovery without secrets", async () => {
+    const f = fixture();
+    for (const path of [
+      "/.well-known/oauth-authorization-server",
+      "/.well-known/oauth-protected-resource/mcp",
+    ]) {
+      const r = await worker.fetch(new Request(origin + path), f.env, f.ctx);
+      expect(r.status).toBe(200);
+      expect(await r.text()).not.toContain(f.env.GOOGLE_CLIENT_SECRET);
+    }
+  });
+  it("rejects forged consent and callback state", async () => {
+    const f = fixture();
+    for (const req of [
+      new Request(origin + "/authorize", {
+        method: "POST",
+        headers: { Origin: origin },
+        body: new URLSearchParams({ handle: "forged", decision: "approve" }),
+      }),
+      new Request(origin + "/callback?state=forged&code=canary"),
+    ]) {
+      const r = await worker.fetch(req, f.env, f.ctx);
+      expect(r.status).toBe(400);
+      expect(r.headers.get("Location")).toBeNull();
+    }
+  });
+  it("does not access stale namespace records", async () => {
+    const f = fixture();
+    f.records.set("experimental-secret", { value: "canary" });
+    await worker.fetch(new Request(origin + "/mcp"), f.env, f.ctx);
+    expect(f.records.get("experimental-secret")?.value).toBe("canary");
+  });
+});
+
+describe("resource binding", () => {
+  it("rejects issued token at a different configured resource", async () => {
+    const a = await authorized();
+    a.env.PUBLIC_ORIGIN = "https://other.example";
+    const r = await worker.fetch(
+      new Request(a.env.PUBLIC_ORIGIN + "/mcp", {
+        headers: { Authorization: "Bearer " + a.tokens.access_token },
+      }),
+      a.env,
+      a.ctx,
+    );
+    expect(r.status).toBe(401);
+  });
+});
+
+describe("registration and revocation", () => {
+  it("registers a public PKCE client through HTTP", async () => {
+    const f = fixture();
+    const r = await worker.fetch(
+      new Request(origin + "/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          redirect_uris: ["https://client.example/callback"],
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+        }),
+      }),
+      f.env,
+      f.ctx,
+    );
+    expect(r.status).toBe(201);
+    expect(await r.text()).toContain("client_id");
+  });
+  it("revokes an issued token through HTTP", async () => {
+    const a = await authorized();
+    const r = await worker.fetch(
+      new Request(origin + "/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          client_id: a.client.clientId,
+          token: a.tokens.access_token,
+        }),
+      }),
+      a.env,
+      a.ctx,
+    );
+    expect(r.status).toBe(200);
+    expect((await a.call(rpc("ping"))).status).toBe(401);
+  });
+});
+
+describe("hardening denial boundaries", () => {
+  it.each([
+    "PUBLIC_ORIGIN",
+    "OAUTH_STORAGE_VERSION",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "ALLOWED_EMAIL",
+    "OWNER_GOOGLE_SUB",
+  ] as const)("fails closed when %s is missing", async (key) => {
+    const f = fixture();
+    f.env[key] = "";
+    expect(
+      (await worker.fetch(new Request(origin + "/mcp"), f.env, f.ctx)).status,
+    ).toBe(503);
+  });
+  it("denies KV outage without logging raw failure details", async () => {
+    const f = fixture();
+    f.env.OAUTH_KV.get = (() => {
+      throw new Error("synthetic-secret-canary");
+    }) as typeof f.env.OAUTH_KV.get;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const r = await worker.fetch(
+        new Request(origin + "/mcp", {
+          headers: { Authorization: "Bearer a:b:c" },
+        }),
+        f.env,
+        f.ctx,
+      );
+      expect(r.status).toBeGreaterThanOrEqual(400);
+      expect(await r.text()).not.toContain("canary");
+      expect(
+        JSON.stringify([...warn.mock.calls, ...error.mock.calls]),
+      ).not.toContain("canary");
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+  it("exposes only the two read-only tools and rejects a proposed write tool", async () => {
+    const a = await authorized();
+    const raw = await (await a.call(rpc("tools/list"))).text();
+    const line = raw.split("\n").find((l) => l.startsWith("data: "));
+    const data = JSON.parse(line ? line.slice(6) : raw) as {
+      result: {
+        tools: { name: string; annotations: { readOnlyHint: boolean } }[];
+      };
+    };
+    expect(data.result.tools.map((t) => t.name).sort()).toEqual([
+      "ping",
+      "read_note",
+    ]);
+    expect(data.result.tools.every((t) => t.annotations.readOnlyHint)).toBe(
+      true,
+    );
+    expect(
+      await (
+        await a.call(rpc("tools/call", { name: "create_page", arguments: {} }))
+      ).text(),
+    ).toMatch(/error|isError/);
+  });
+});

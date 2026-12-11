@@ -1,0 +1,87 @@
+import type { Env } from "../config/env";
+import { exchangeGoogle, verifyIdentity } from "./google";
+const escape = (value: string) =>
+  value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export async function authRoutes(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url);
+  const oauth = env.OAUTH_PROVIDER;
+  if (url.pathname === "/authorize" && req.method === "GET") {
+    const original = await oauth.parseAuthRequest(req);
+    if (
+      !original.scope.includes("mcp:read") ||
+      original.scope.some((s) => !["mcp:read", "offline_access"].includes(s)) ||
+      original.codeChallengeMethod !== "S256"
+    )
+      return new Response("Invalid authorization request", { status: 400 });
+    const consent = await oauth.beginConsent(original);
+    consent.headers.set("Content-Type", "text/html; charset=utf-8");
+    return new Response(
+      `<!doctype html><html lang="en"><meta charset="utf-8"><title>Grimoire authorization</title><h1>Allow read-only Grimoire access?</h1><p>Client: ${escape(original.clientId)}</p><p>Redirect: ${escape(original.redirectUri)}</p><p>Scopes: ${escape(original.scope.join(" "))}</p><p>Only synthetic demonstration data is available. Continue with the owner Google account.</p><form method="post" action="/authorize"><input type="hidden" name="handle" value="${escape(consent.handle)}"><button name="decision" value="approve">Allow</button><button name="decision" value="deny">Deny</button></form></html>`,
+      { headers: consent.headers },
+    );
+  }
+  if (url.pathname === "/authorize" && req.method === "POST") {
+    if (req.headers.get("Origin") !== env.PUBLIC_ORIGIN)
+      return new Response("Forbidden", { status: 403 });
+    const form = await req.formData();
+    const handle = String(form.get("handle") ?? "");
+    if (form.get("decision") !== "approve") {
+      const denied = await oauth.denyConsent(req, handle);
+      return new Response(null, { status: 302, headers: denied.headers });
+    }
+    const approved = await oauth.approveConsent(req, handle);
+    const nonce = crypto.randomUUID();
+    const verifier = crypto.randomUUID() + crypto.randomUUID();
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(verifier),
+    );
+    const challenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    const upstream = await oauth.beginUpstream(approved.request, {
+      data: { nonce, verifier },
+      headers: approved.headers,
+    });
+    const target = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    target.search = new URLSearchParams({
+      client_id: env.GOOGLE_CLIENT_ID,
+      redirect_uri: env.PUBLIC_ORIGIN + "/callback",
+      response_type: "code",
+      scope: "openid email",
+      state: upstream.state,
+      nonce,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      prompt: "select_account",
+    }).toString();
+    upstream.headers.set("Location", target.href);
+    return new Response(null, { status: 302, headers: upstream.headers });
+  }
+  if (url.pathname === "/callback" && req.method === "GET") {
+    const upstream = await oauth.finishUpstream<{
+      nonce: string;
+      verifier: string;
+    }>(req);
+    const code = url.searchParams.get("code");
+    if (!code || url.searchParams.has("error"))
+      return new Response("Authorization failed", {
+        status: 400,
+        headers: upstream.headers,
+      });
+    const token = await exchangeGoogle(code, upstream.data.verifier, env);
+    const sub = await verifyIdentity(token, upstream.data.nonce, env);
+    const result = await oauth.completeAuthorization({
+      request: upstream.request,
+      userId: sub,
+      metadata: {},
+      scope: upstream.request.scope,
+      props: { sub },
+      revokeExistingGrants: true,
+    });
+    upstream.headers.set("Location", result.redirectTo);
+    return new Response(null, { status: 302, headers: upstream.headers });
+  }
+  return new Response("Not found", { status: 404 });
+}

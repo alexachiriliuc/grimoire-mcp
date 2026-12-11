@@ -1,0 +1,117 @@
+﻿import OAuthProvider, {
+  type OAuthProviderOptions,
+  type OAuthResourceContext,
+} from "@cloudflare/workers-oauth-provider";
+import { validateConfig, type Env } from "./config/env";
+import { authRoutes } from "./auth/routes";
+import { mcp } from "./mcp/server";
+import { limitBody, secure } from "./security/http";
+export function providerOptions(env: Env): OAuthProviderOptions<Env> {
+  return {
+    apiRoute: "/mcp",
+    apiHandler: {
+      async fetch(req, bindings, ctx) {
+        const auth = (ctx as OAuthResourceContext<unknown>).auth;
+        if (
+          auth?.userId !== bindings.OWNER_GOOGLE_SUB ||
+          auth.audience !== bindings.PUBLIC_ORIGIN + "/mcp" ||
+          !auth.scope.includes("mcp:read")
+        )
+          return new Response("Forbidden", { status: 403 });
+        if (new URL(req.url).pathname !== "/mcp")
+          return new Response("Not found", { status: 404 });
+        return mcp.fetch(req);
+      },
+    },
+    defaultHandler: { fetch: authRoutes },
+    authorizeEndpoint: "/authorize",
+    tokenEndpoint: "/oauth/token",
+    clientRegistrationEndpoint: "/oauth/register",
+    scopesSupported: ["mcp:read", "offline_access"],
+    requiredScopes: ["mcp:read"],
+    resourceMetadata: {
+      resource: env.PUBLIC_ORIGIN + "/mcp",
+      authorization_servers: [env.PUBLIC_ORIGIN],
+    },
+    accessTokenTTL: 900,
+    refreshTokenTTL: 86400,
+    clientRegistrationTTL: 86400,
+    onError: () => {
+      /* Suppress library diagnostic logging. */
+    },
+  };
+}
+export default {
+  async fetch(
+    req: Request,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
+    if (new URL(req.url).pathname === "/health" && req.method === "GET")
+      return secure(Response.json({ status: "ok" }));
+    try {
+      validateConfig(env);
+    } catch {
+      return secure(new Response("Service unavailable", { status: 503 }));
+    }
+    const url = new URL(req.url);
+    if (url.origin !== env.PUBLIC_ORIGIN)
+      return secure(new Response("Forbidden", { status: 403 }));
+    const origin = req.headers.get("Origin");
+    if (origin && origin !== env.PUBLIC_ORIGIN)
+      return secure(new Response("Forbidden", { status: 403 }));
+    if (!["GET", "POST", "DELETE"].includes(req.method))
+      return secure(new Response("Method not allowed", { status: 405 }));
+    try {
+      await limitBody(req);
+    } catch {
+      return secure(new Response("Request too large", { status: 413 }));
+    }
+    // Fresh key space; never read experimental OAuth records. Proxy preserves KV method receivers.
+    const kv = env.OAUTH_KV;
+    const prefix = env.OAUTH_STORAGE_VERSION + ":";
+    const isolated = new Proxy(kv, {
+      get(target, key) {
+        if (
+          key === "get" ||
+          key === "getWithMetadata" ||
+          key === "put" ||
+          key === "delete"
+        )
+          return (name: string, ...args: unknown[]) =>
+            Reflect.apply(Reflect.get(target, key), target, [
+              prefix + name,
+              ...args,
+            ]);
+        if (key === "list")
+          return async (options: KVNamespaceListOptions = {}) => {
+            const result = await kv.list({
+              ...options,
+              prefix: prefix + (options.prefix ?? ""),
+            });
+            return {
+              ...result,
+              keys: result.keys.map((k) => ({
+                ...k,
+                name: k.name.slice(prefix.length),
+              })),
+            };
+          };
+        return Reflect.get(target, key);
+      },
+    });
+    try {
+      return secure(
+        await new OAuthProvider(providerOptions(env)).fetch(
+          req,
+          { ...env, OAUTH_KV: isolated },
+          ctx,
+        ),
+      );
+    } catch {
+      return secure(
+        new Response("Request could not be completed", { status: 400 }),
+      );
+    }
+  },
+};

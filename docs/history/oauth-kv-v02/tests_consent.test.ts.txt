@@ -1,0 +1,95 @@
+﻿import { describe, it, expect } from "vitest";
+import { getOAuthApi } from "@cloudflare/workers-oauth-provider";
+import { providerOptions } from "../src/index";
+import { fixture } from "./helpers";
+async function transaction() {
+  const f = fixture();
+  const oauth = getOAuthApi(providerOptions(f.env), f.env);
+  const client = await oauth.createClient({
+    redirectUris: ["https://client.example/callback"],
+    tokenEndpointAuthMethod: "none",
+  });
+  const query = new URLSearchParams({
+    client_id: client.clientId,
+    redirect_uri: "https://client.example/callback",
+    response_type: "code",
+    scope: "mcp:read",
+    code_challenge: "a".repeat(43),
+    code_challenge_method: "S256",
+    resource: f.env.PUBLIC_ORIGIN + "/mcp",
+  });
+  const request = await oauth.parseAuthRequest(
+    new Request(f.env.PUBLIC_ORIGIN + "/authorize?" + query),
+  );
+  return { ...f, oauth, request };
+}
+const cookies = (headers: Headers) =>
+  headers
+    .getSetCookie()
+    .map((c) => c.split(";")[0])
+    .join("; ");
+describe("real provider consent and state binding", () => {
+  it("requires the consent browser cookie", async () => {
+    const a = await transaction();
+    const c = await a.oauth.beginConsent(a.request);
+    await expect(
+      a.oauth.approveConsent(
+        new Request(a.env.PUBLIC_ORIGIN + "/authorize", { method: "POST" }),
+        c.handle,
+      ),
+    ).rejects.toThrow();
+  });
+  it("accepts consent only once sequentially", async () => {
+    const a = await transaction();
+    const c = await a.oauth.beginConsent(a.request);
+    const req = new Request(a.env.PUBLIC_ORIGIN + "/authorize", {
+      method: "POST",
+      headers: { Cookie: cookies(c.headers), Origin: a.env.PUBLIC_ORIGIN },
+    });
+    expect((await a.oauth.approveConsent(req, c.handle)).request.clientId).toBe(
+      a.request.clientId,
+    );
+    await expect(a.oauth.approveConsent(req, c.handle)).rejects.toThrow();
+  });
+  it("requires upstream browser cookie", async () => {
+    const a = await transaction();
+    const u = await a.oauth.beginUpstream(a.request, {
+      data: { nonce: "synthetic" },
+    });
+    await expect(
+      a.oauth.finishUpstream(
+        new Request(a.env.PUBLIC_ORIGIN + "/callback?state=" + u.state),
+      ),
+    ).rejects.toThrow();
+  });
+  it("consumes upstream state once sequentially", async () => {
+    const a = await transaction();
+    const u = await a.oauth.beginUpstream(a.request, {
+      data: { nonce: "synthetic" },
+    });
+    const req = new Request(
+      a.env.PUBLIC_ORIGIN + "/callback?state=" + u.state,
+      { headers: { Cookie: cookies(u.headers) } },
+    );
+    expect((await a.oauth.finishUpstream(req)).request.clientId).toBe(
+      a.request.clientId,
+    );
+    await expect(a.oauth.finishUpstream(req)).rejects.toThrow();
+  });
+  it("rejects unregistered redirect for known client", async () => {
+    const a = await transaction();
+    await expect(
+      a.oauth.parseAuthRequest(
+        new Request(
+          a.env.PUBLIC_ORIGIN +
+            "/authorize?" +
+            new URLSearchParams({
+              client_id: a.request.clientId,
+              redirect_uri: "https://evil.example/callback",
+              response_type: "code",
+            }),
+        ),
+      ),
+    ).rejects.toThrow();
+  });
+});

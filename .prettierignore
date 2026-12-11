@@ -1,0 +1,6 @@
+node_modules
+.npm
+.wrangler
+.idea
+package-lock.json
+wrangler.production.jsonc

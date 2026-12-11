@@ -1,0 +1,32 @@
+import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
+export interface Env {
+  OAUTH_KV: KVNamespace;
+  OAUTH_PROVIDER: OAuthHelpers;
+  PUBLIC_ORIGIN: string;
+  OAUTH_STORAGE_VERSION: string;
+  GOOGLE_CLIENT_ID: string;
+  GOOGLE_CLIENT_SECRET: string;
+  ALLOWED_EMAIL: string;
+  OWNER_GOOGLE_SUB: string;
+}
+export function validateConfig(env: Env): void {
+  for (const key of [
+    "PUBLIC_ORIGIN",
+    "OAUTH_STORAGE_VERSION",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "ALLOWED_EMAIL",
+    "OWNER_GOOGLE_SUB",
+  ] as const) {
+    if (!env[key]?.trim() || env[key].startsWith("replace-"))
+      throw new Error("Configuration unavailable");
+  }
+  const origin = new URL(env.PUBLIC_ORIGIN);
+  if (
+    origin.protocol !== "https:" ||
+    origin.origin !== env.PUBLIC_ORIGIN ||
+    !env.OAUTH_KV ||
+    !/^[a-z0-9-]{3,40}$/.test(env.OAUTH_STORAGE_VERSION)
+  )
+    throw new Error("Configuration unavailable");
+}

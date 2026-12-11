@@ -1,0 +1,23 @@
+﻿# Security review findings
+
+| Severity      | Status                                 | Finding and disposition                                                                                                                                                                                                            |
+| ------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Critical      | None verified                          | No claim of exhaustive security assurance.                                                                                                                                                                                         |
+| High          | Reproduced locally; deployment blocked | OAuth KV consumption is not atomic across locations. Concurrent downstream code/refresh reuse cannot be excluded. Production blocked: eliminate lifecycle races and refresh reuse through a supported implementation; see ADR 002. |
+| Medium        | Verified missing control               | Public DCR/authorization/token routes have no configured distributed abuse limiter. Quota exhaustion remains possible. Configure suitable free-plan controls or restrict exposure before deployment.                               |
+| Medium        | Unverified external configuration      | Platform logs/traces/exports may capture callback codes. Tracked configuration disables observability; existing remote settings were not inspected. Operator must verify them.                                                     |
+| Low           | Verified testing limitation            | Node tests use synthetic KV and runtime shim; workerd checks only routing/authentication rejection and metadata. Real browser and ChatGPT end-to-end testing remains outstanding.                                                  |
+| Informational | Verified                               | No persistent audit trail yet; only synthetic read-only tools. Add attributed audit events before real data/write operations.                                                                                                      |
+| Informational | Verified                               | Transitive node-domexception deprecation warning and inherited npm min-release-age warning; no global settings changed.                                                                                                            |
+
+Secret review covers all trackable project files and ignore rules, without opening ignored credentials or IDE files. Automated pattern matching is deliberately limited and does not prove that all possible secret formats are absent. Dependencies were checked with npm audit; registry results are time-dependent and do not establish absence of undisclosed vulnerabilities.
+
+Library-owned mechanisms reviewed against installed source/types: PKCE, redirect matching, resource validation, token expiry/revocation/refresh, consent/upstream cookie binding and encrypted transactions. Application-owned controls: canonical origin, request bound, explicit consent UI, Google claims/owner checks, current-owner/scope/resource enforcement, namespace isolation and error/header handling.
+
+## Hardening review update
+
+ADR 002 supersedes the earlier “exploit not demonstrated” qualification: seven deterministic local characterization tests now reproduce concurrent code/state use, concurrent refresh, repeated previous-refresh reuse, refresh-after-revocation resurrection and stale-token acceptance. These are confirmed in the synthetic harness against the actual library/HTTP boundary, not observed on remote Cloudflare infrastructure. High remains OPEN and deployment is blocked; acceptance criteria are not met.
+
+Strongly consistent storage alone cannot repair the library's previous-refresh policy or make its multi-call lifecycle transactional. No unsupported adapter or remote change was made. See ADR 002 for supported architectural alternatives and closure requirements, owner-bootstrap.md for the non-public enrollment procedure, and hardening-review.md for rate limiting, logging, fail-closed and future write boundaries.
+
+The existing mcp:read transport check is insufficient for any future write tool. Domain-level authorization does not exist yet and must precede write registration; annotations do not enforce permissions. Direct dependency console.warn paths also mean onError is not a universal log-suppression guarantee.

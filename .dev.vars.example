@@ -1,0 +1,4 @@
+﻿# Private local configuration. Auth0 issuer must end with /; PUBLIC_ORIGIN must not.
+PUBLIC_ORIGIN=https://localhost:8787
+AUTH0_ISSUER=https://replace-tenant.example.invalid/
+OWNER_SUB=replace-with-auth0-user-id

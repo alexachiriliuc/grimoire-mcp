@@ -1,0 +1,57 @@
+﻿import { vi } from "vitest";
+import type { Env } from "../src/config/env";
+export function fixture() {
+  const records = new Map<string, { value: string; expiration?: number }>();
+  const kv = {
+    async get(key: string, type?: string | { type?: string }) {
+      const row = records.get(key);
+      if (!row || (row.expiration && row.expiration <= Date.now() / 1000))
+        return null;
+      return type === "json" ||
+        (typeof type === "object" && type.type === "json")
+        ? JSON.parse(row.value)
+        : row.value;
+    },
+    async put(
+      key: string,
+      value: string,
+      options?: { expirationTtl?: number; expiration?: number },
+    ) {
+      records.set(key, {
+        value,
+        expiration:
+          options?.expiration ??
+          (options?.expirationTtl
+            ? Date.now() / 1000 + options.expirationTtl
+            : undefined),
+      });
+    },
+    async delete(key: string) {
+      records.delete(key);
+    },
+    async list(options?: { prefix?: string }) {
+      return {
+        keys: [...records.keys()]
+          .filter((k) => k.startsWith(options?.prefix ?? ""))
+          .map((name) => ({ name })),
+        list_complete: true,
+        cacheStatus: null,
+      };
+    },
+  };
+  const env = {
+    OAUTH_KV: kv,
+    PUBLIC_ORIGIN: "https://grimoire.example",
+    OAUTH_STORAGE_VERSION: "test-v02",
+    GOOGLE_CLIENT_ID: "synthetic-client",
+    GOOGLE_CLIENT_SECRET: "synthetic-secret",
+    ALLOWED_EMAIL: "owner@example.invalid",
+    OWNER_GOOGLE_SUB: "123456789",
+  } as unknown as Env;
+  const ctx = {
+    waitUntil: vi.fn(),
+    passThroughOnException: vi.fn(),
+    props: {},
+  } as unknown as ExecutionContext;
+  return { env, ctx, records };
+}

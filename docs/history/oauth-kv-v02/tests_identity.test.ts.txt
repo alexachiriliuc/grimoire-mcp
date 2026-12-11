@@ -1,0 +1,54 @@
+﻿import { describe, it, expect } from "vitest";
+import { generateKeyPair, SignJWT, createLocalJWKSet, exportJWK } from "jose";
+import { verifyIdentity } from "../src/auth/google";
+import { fixture } from "./helpers";
+const pair = await generateKeyPair("RS256");
+const keys = createLocalJWKSet({
+  keys: [{ ...(await exportJWK(pair.publicKey)), kid: "test" }],
+});
+async function token(changes: Record<string, unknown> = {}, wrongKey = false) {
+  const key = wrongKey
+    ? (await generateKeyPair("RS256")).privateKey
+    : pair.privateKey;
+  return new SignJWT({
+    iss: "https://accounts.google.com",
+    aud: "synthetic-client",
+    sub: "123456789",
+    email: "owner@example.invalid",
+    email_verified: true,
+    nonce: "nonce",
+    iat: Math.floor(Date.now() / 1000),
+    exp: Math.floor(Date.now() / 1000) + 300,
+    ...changes,
+  })
+    .setProtectedHeader({ alg: "RS256", kid: "test" })
+    .sign(key);
+}
+describe("Google identity cryptographic boundary", () => {
+  it("accepts the verified owner", async () => {
+    expect(
+      await verifyIdentity(await token(), "nonce", fixture().env, keys),
+    ).toBe("123456789");
+  });
+  it.each([
+    { iss: "https://evil.example" },
+    { aud: "other" },
+    { aud: ["synthetic-client", "other"] },
+    { sub: "other" },
+    { email: "other@example.invalid" },
+    { email_verified: false },
+    { nonce: "other" },
+    { exp: 1 },
+    { azp: "other" },
+    { exp: undefined },
+  ])("rejects invalid claims %j", async (changes) => {
+    await expect(
+      verifyIdentity(await token(changes), "nonce", fixture().env, keys),
+    ).rejects.toThrow();
+  });
+  it("rejects invalid signature", async () => {
+    await expect(
+      verifyIdentity(await token({}, true), "nonce", fixture().env, keys),
+    ).rejects.toThrow();
+  });
+});

@@ -1,4 +1,13 @@
 # Logs
+.idea/
+.dev.vars*
+!.dev.vars.example
+.wrangler/
+wrangler.production.jsonc
+credentials*
+*.pem
+*.key
+*.tmp
 logs
 *.log
 npm-debug.log*

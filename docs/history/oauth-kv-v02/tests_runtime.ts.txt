@@ -1,0 +1,2 @@
+﻿// Only the runtime base class is replaced; OAuth logic and cryptography are real.
+export class WorkerEntrypoint {}

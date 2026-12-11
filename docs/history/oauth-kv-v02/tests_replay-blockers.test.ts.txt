@@ -1,0 +1,268 @@
+﻿import { describe, expect, it } from "vitest";
+import { getOAuthApi } from "@cloudflare/workers-oauth-provider";
+import worker, { providerOptions } from "../src/index";
+import { fixture } from "./helpers";
+
+// Characterization of deployment blockers, NOT passing security acceptance tests.
+// Pause real storage operations at deterministic boundaries; OAuth/crypto are not mocked.
+function barrier(parties: number) {
+  let arrived = 0;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return async () => {
+    if (++arrived === parties) release();
+    await ready;
+  };
+}
+function intercept(
+  f: ReturnType<typeof fixture>,
+  hooks: {
+    get?: (key: string) => Promise<void>;
+    put?: (key: string) => Promise<void>;
+  },
+) {
+  const original = f.env.OAUTH_KV;
+  f.env.OAUTH_KV = new Proxy(original, {
+    get(target, property) {
+      if (property === "get")
+        return async (key: string, ...args: unknown[]) => {
+          const result = await Reflect.apply(target.get, target, [
+            key,
+            ...args,
+          ]);
+          await hooks.get?.(key);
+          return result;
+        };
+      if (property === "put")
+        return async (key: string, ...args: unknown[]) => {
+          await hooks.put?.(key);
+          return Reflect.apply(target.put, target, [key, ...args]);
+        };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+async function pending() {
+  const f = fixture();
+  const oauth = getOAuthApi(providerOptions(f.env), f.env);
+  const client = await oauth.createClient({
+    redirectUris: ["https://client.example/callback"],
+    tokenEndpointAuthMethod: "none",
+    grantTypes: ["authorization_code", "refresh_token"],
+    responseTypes: ["code"],
+  });
+  const verifier = "a".repeat(64);
+  const challenge = Buffer.from(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)),
+  ).toString("base64url");
+  const query = new URLSearchParams({
+    client_id: client.clientId,
+    redirect_uri: "https://client.example/callback",
+    response_type: "code",
+    scope: "mcp:read offline_access",
+    resource: f.env.PUBLIC_ORIGIN + "/mcp",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  });
+  const request = await oauth.parseAuthRequest(
+    new Request(f.env.PUBLIC_ORIGIN + "/authorize?" + query),
+  );
+  const grant = await oauth.completeAuthorization({
+    request,
+    userId: f.env.OWNER_GOOGLE_SUB,
+    scope: request.scope,
+    metadata: {},
+    props: { sub: f.env.OWNER_GOOGLE_SUB },
+  });
+  for (const [key, value] of [...f.records]) {
+    f.records.set("test-v02:" + key, value);
+    f.records.delete(key);
+  }
+  const token = (params: Record<string, string>) =>
+    worker.fetch(
+      new Request(f.env.PUBLIC_ORIGIN + "/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({ client_id: client.clientId, ...params }),
+      }),
+      f.env,
+      f.ctx,
+    );
+  const exchange = () =>
+    token({
+      grant_type: "authorization_code",
+      code: new URL(grant.redirectTo).searchParams.get("code")!,
+      code_verifier: verifier,
+      redirect_uri: request.redirectUri,
+      resource: request.resource!,
+    });
+  const read = (access: string) =>
+    worker.fetch(
+      new Request(f.env.PUBLIC_ORIGIN + "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + access,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "ping", arguments: {} },
+        }),
+      }),
+      f.env,
+      f.ctx,
+    );
+  return { ...f, token, exchange, read };
+}
+type Tokens = { access_token: string; refresh_token: string };
+describe("BLOCKER characterization: provider 1.4.2", () => {
+  it("issues two usable tokens for concurrent redemption of one code", async () => {
+    const a = await pending();
+    const wait = barrier(2);
+    intercept(a, {
+      get: async (k) => {
+        if (k.includes(":grant:")) await wait();
+      },
+    });
+    const responses = await Promise.all([a.exchange(), a.exchange()]);
+    expect(responses.map((r) => r.status)).toEqual([200, 200]);
+    const tokens = await Promise.all(
+      responses.map((r) => r.json() as Promise<Tokens>),
+    );
+    for (const t of tokens)
+      expect((await a.read(t.access_token)).status).toBe(200);
+  });
+  it("allows concurrent refresh of the same credential", async () => {
+    const a = await pending();
+    const t = (await (await a.exchange()).json()) as Tokens;
+    const wait = barrier(2);
+    intercept(a, {
+      get: async (k) => {
+        if (k.includes(":grant:")) await wait();
+      },
+    });
+    const refresh = () =>
+      a.token({ grant_type: "refresh_token", refresh_token: t.refresh_token });
+    const results = await Promise.all([refresh(), refresh()]);
+    expect(results.map((r) => r.status)).toEqual([200, 200]);
+  });
+  it("allows repeated sequential reuse of the original previous refresh token", async () => {
+    const a = await pending();
+    const t = (await (await a.exchange()).json()) as Tokens;
+    for (let i = 0; i < 3; i++)
+      expect(
+        (
+          await a.token({
+            grant_type: "refresh_token",
+            refresh_token: t.refresh_token,
+          })
+        ).status,
+      ).toBe(200);
+  });
+  it("resurrects a grant when an in-flight refresh writes after revocation", async () => {
+    const a = await pending();
+    const t = (await (await a.exchange()).json()) as Tokens;
+    let resume!: () => void;
+    const paused = new Promise<void>((r) => {
+      resume = r;
+    });
+    let reached!: () => void;
+    const ready = new Promise<void>((r) => {
+      reached = r;
+    });
+    intercept(a, {
+      put: async (k) => {
+        if (k.includes(":grant:")) {
+          reached();
+          await paused;
+        }
+      },
+    });
+    const refreshing = a.token({
+      grant_type: "refresh_token",
+      refresh_token: t.refresh_token,
+    });
+    await ready;
+    try {
+      expect((await a.token({ token: t.refresh_token })).status).toBe(200);
+    } finally {
+      resume();
+    }
+    const response = await refreshing;
+    expect(response.status).toBe(200);
+    const next = (await response.json()) as Tokens;
+    expect((await a.read(next.access_token)).status).toBe(200);
+  });
+  it("can accept a revoked token from a stale KV read", async () => {
+    const a = await pending();
+    const t = (await (await a.exchange()).json()) as Tokens;
+    const row = [...a.records].find(([k]) => k.includes(":token:"))!;
+    expect((await a.token({ token: t.access_token })).status).toBe(200);
+    // Simulated stale replica, not a remote consistency measurement.
+    a.records.set(row[0], row[1]);
+    expect((await a.read(t.access_token)).status).toBe(200);
+  });
+  it.each(["consent", "upstream"] as const)(
+    "consumes one %s transaction twice concurrently",
+    async (kind) => {
+      const f = fixture();
+      const oauth = getOAuthApi(providerOptions(f.env), f.env);
+      const client = await oauth.createClient({
+        redirectUris: ["https://client.example/callback"],
+        tokenEndpointAuthMethod: "none",
+      });
+      const request = await oauth.parseAuthRequest(
+        new Request(
+          f.env.PUBLIC_ORIGIN +
+            "/authorize?" +
+            new URLSearchParams({
+              client_id: client.clientId,
+              redirect_uri: client.redirectUris[0]!,
+              response_type: "code",
+              code_challenge: "a".repeat(43),
+              code_challenge_method: "S256",
+              scope: "mcp:read",
+            }),
+        ),
+      );
+      const transaction =
+        kind === "consent"
+          ? await oauth.beginConsent(request)
+          : await oauth.beginUpstream(request, { data: {} });
+      const handle =
+        "handle" in transaction ? transaction.handle : transaction.state;
+      const cookie = transaction.headers
+        .getSetCookie()
+        .map((c) => c.split(";")[0])
+        .join("; ");
+      const wait = barrier(2);
+      intercept(f, {
+        get: async (key) => {
+          if (key.startsWith("transaction:")) await wait();
+        },
+      });
+      const bound = getOAuthApi(providerOptions(f.env), f.env);
+      const call = () =>
+        kind === "consent"
+          ? bound.approveConsent(
+              new Request(f.env.PUBLIC_ORIGIN + "/authorize", {
+                method: "POST",
+                headers: { Cookie: cookie, Origin: f.env.PUBLIC_ORIGIN },
+              }),
+              handle,
+            )
+          : bound.finishUpstream(
+              new Request(f.env.PUBLIC_ORIGIN + "/callback?state=" + handle, {
+                headers: { Cookie: cookie },
+              }),
+            );
+      const results = await Promise.allSettled([call(), call()]);
+      expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    },
+  );
+});

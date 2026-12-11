@@ -1,0 +1,16 @@
+﻿# Owner identity bootstrap (operator procedure; not executed)
+
+`OWNER_GOOGLE_SUB` remains mandatory. Do not temporarily remove subject checks, accept the first login, use a public `/enroll` route, print claims/tokens from `/callback`, or copy an ID token into chat, a JWT decoder website, command arguments or logs. A Google Cloud test-user list is not proof of identity.
+
+Before any production deployment, an operator on a trusted workstation must use a separately reviewed local OIDC bootstrap client with the configured Google Web client. This bootstrap utility is a requirement/procedure, not an implemented feature of Grimoire.
+
+1. Obtain the client credentials privately from the operator's existing secret store into process memory/ignored local configuration; do not expose them to a coding agent. Verify the operator-selected account and exact expected verified email independently.
+2. Use a dedicated registered loopback callback on that Web client (or an existing trusted administrative OIDC flow). Any Google redirect configuration change requires separate authorization. Bind only to loopback; never a tunnel/public listener. Use an ephemeral port only if the exact URI is permitted by Google's Web client configuration; do not assume native-client loopback exemptions apply.
+3. Generate fresh state, nonce and S256 PKCE verifier. Keep transaction state in local memory, request only `openid email`, require explicit account selection, and bind the callback to the originating local browser/session. Reject unsolicited/multiple callbacks and stale state. Disable HTTP access logs, URL history telemetry and debug traces; never print callback query parameters.
+4. Exchange the code server-side. Verify Google's JWKS signature, allowed issuer, exact audience/authorized party, expiry/issuance time, nonce, nonempty stable subject and `email_verified === true`; compare email to the independently selected owner. Use an established OIDC/JWT library, not decoded unverified claims or a debugging tokeninfo endpoint. This verification is distinct from the production verifier's already-bound subject check.
+5. Display only the verified `sub` in the local operator UI, with no raw ID/access token. Subject is still private identity metadata: transfer it directly to the operator-managed Workers Secret workflow outside this task, not Git/chat. Do not automatically issue any Grimoire grant during enrollment. Discard tokens/state, close the bootstrap listener and remove any temporary callback registration under separate approval.
+6. Configure both ALLOWED_EMAIL and OWNER_GOOGLE_SUB. First production login must pass both. If a subject is already bound, never replace it through normal login. Owner replacement requires an authenticated administrative change, old-grant invalidation and an unused OAuth storage epoch; rollback must not revive old grants.
+
+No secure bootstrap client currently exists in this repo; a verified administrative source or separately reviewed local utility is a deployment prerequisite. An operator who cannot establish the subject with this verification must leave the service unconfigured (503), not bypass the check.
+
+Reference: [Google OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect).
